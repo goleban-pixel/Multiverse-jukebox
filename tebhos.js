@@ -6,6 +6,8 @@ const { sesParcalari } = require("./ses");
 const ADRES = process.env.TEBHOS_API || "https://api.tebhos.com";
 const BOS_BEKLEME = 120000; // sıra bitince odada kalma süresi
 const YALNIZ_BEKLEME = 60000; // odada kimse kalmayınca kalma süresi
+const HAZIR_BEKLEME = Number(process.env.HAZIR_BEKLEME) || 30000; // TEBHOS cevap vermezse yeniden denenir
+const ADRESIM = process.env.RENDER_EXTERNAL_URL; // Render bunu kendisi verir
 const uyu = (ms) => new Promise((r) => setTimeout(r, ms));
 const siraSilHatasi = (metin) => Object.assign(new Hata(metin), { siraSil: true });
 
@@ -74,8 +76,16 @@ class Tebhos {
         if (kapandi) return;
         kapandi = true;
         clearInterval(kalp);
+        clearTimeout(hazir);
         bitti({ kod, neden, acildi });
       };
+      // TEBHOS giriş isteğini cevapsız bırakabiliyor; sonsuza dek beklemek yerine yeniden bağlan
+      const hazir = setTimeout(() => {
+        if (acildi) return;
+        this.oturum = null;
+        try { ws.close(); } catch { /* zaten kapalı */ }
+        son(0, "giriş cevabı gelmedi");
+      }, HAZIR_BEKLEME);
       const kimlik = () => this.gonder(2, { token: this.token, properties: { os: process.platform, browser: "multiverse-jukebox", device: "multiverse-jukebox" } });
       const at = () => this.gonder(1, this.no);
       ws.onmessage = (ev) => {
@@ -246,7 +256,7 @@ class Tebhos {
       this.bekleyen.set(id, { kanalId, tamam: bitir(tamam), hata: bitir(hata) });
       this.gonder(4, { guild_id: id, channel_id: kanalId, self_mute: false, self_deaf: true, self_video: false, self_stream: false });
     });
-    const ses = { sunucuId: id, kanalId, baglantiId: izin.connection_id, oda: null, kaynak: null, kapali: false };
+    const ses = { sunucuId: id, yaziKanali: mesaj.kanalId, kanalId, baglantiId: izin.connection_id, oda: null, kaynak: null, kapali: false };
     this.sesler.set(id, ses);
     try {
       await this.odayaBaglan(ses, izin);
@@ -263,14 +273,20 @@ class Tebhos {
     const ses = await this.sesAc(mesaj);
     if (signal.aborted) return;
     let kaynak;
+    // Ses bağlantısı koparsa gönderme işlemi hiç bitmeyebilir, durdurulunca beklemeyi bırak
+    const yaDaDur = (is) => new Promise((tamam, hata) => {
+      const kes = () => tamam();
+      signal.addEventListener("abort", kes, { once: true });
+      is.then(tamam, hata).finally(() => signal.removeEventListener("abort", kes));
+    });
     for await (const parca of sesParcalari(sarki, signal)) {
       if (ses.kapali) return;
       kaynak = ses.kaynak;
-      await kaynak.captureFrame(new AudioFrame(parca, 48000, 2, parca.length / 2));
+      await yaDaDur(kaynak.captureFrame(new AudioFrame(parca, 48000, 2, parca.length / 2)));
     }
     if (!kaynak || ses.kapali) return;
     if (signal.aborted) kaynak.clearQueue();
-    else await kaynak.waitForPlayout();
+    else await yaDaDur(Promise.race([uyu(5000), kaynak.waitForPlayout()]));
   }
 
   ayril(id, hemen) {
@@ -285,6 +301,16 @@ class Tebhos {
     if (!hemen) { ses.bos = setTimeout(() => this.ayril(id, true), BOS_BEKLEME); return; }
     this.gonder(4, { guild_id: id, channel_id: null, connection_id: ses.baglantiId });
     this.sesKapat(id, ses);
+  }
+
+  // Bulunduğu sunucu botu kapatırken odadakilere haber verir
+  async kapan() {
+    const sesler = [...this.sesler.values()];
+    const uyandir = ADRESIM ? ` Uyandırmak için şu linki aç, 1 dakika bekle: ${ADRESIM}` : "";
+    await Promise.race([uyu(5000), Promise.allSettled(sesler.map((s) => {
+      this.ayril(s.sunucuId, true);
+      return this.yaz(s.yaziKanali, `😴 Bot kapatıldı veya yeniden başlatılıyor.${uyandir}`);
+    }))]);
   }
 
   sesKoptu(id) {
