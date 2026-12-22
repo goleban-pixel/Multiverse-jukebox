@@ -1,7 +1,7 @@
 // TEBHOS bağlantısı (docs.tebhos.com): mesaj alma, mesaj yazma, ses odasında çalma
 const { Room, RoomEvent, AudioSource, AudioFrame, LocalAudioTrack, TrackPublishOptions, TrackSource, EncryptionType, defaultE2EEOptions } = require("@livekit/rtc-node");
 const { Hata } = require("./jukebox");
-const { sesParcalari, soundcloudAra } = require("./ses");
+const { sesParcalari } = require("./ses");
 
 const ADRES = process.env.TEBHOS_API || "https://api.tebhos.com";
 const BOS_BEKLEME = 120000; // sıra bitince odada kalma süresi
@@ -19,6 +19,7 @@ class Tebhos {
     this.kisiler = new Map(); // connection_id -> { sunucuId, kanalId, kisi }
     this.kanallar = new Map(); // ses kanalı id -> bitrate
     this.sesler = new Map(); // sunucuId -> bağlı ses odası
+    this.acilan = new Map(); // sunucuId -> odaya giriş işlemi (Promise)
     this.bekleyen = new Map(); // sunucuId -> ses izni bekleyen istek
   }
 
@@ -220,7 +221,17 @@ class Tebhos {
     });
   }
 
-  async sesAc(mesaj) {
+  hazirlan(mesaj) { this.sesAc(mesaj).catch(() => {}); } // hata olursa çalma sırasında kullanıcıya söylenir
+
+  sesAc(mesaj) {
+    const id = mesaj.sunucuId;
+    if (this.acilan.has(id)) return this.acilan.get(id);
+    const is = this.odayaGir(mesaj).finally(() => this.acilan.delete(id));
+    this.acilan.set(id, is);
+    return is;
+  }
+
+  async odayaGir(mesaj) {
     const id = mesaj.sunucuId;
     const acik = this.sesler.get(id);
     if (acik) { clearTimeout(acik.bos); return acik; }
@@ -241,7 +252,8 @@ class Tebhos {
       await this.odayaBaglan(ses, izin);
     } catch (e) {
       console.error("Ses sunucusu hatası:", e.message);
-      this.ayril(id, true);
+      this.gonder(4, { guild_id: id, channel_id: null, connection_id: ses.baglantiId });
+      this.sesKapat(id, ses);
       throw siraSilHatasi("⚠️ Ses odasına bağlanırken sorun çıktı, tekrar dene.");
     }
     return ses;
@@ -249,23 +261,9 @@ class Tebhos {
 
   async sesCal(mesaj, sarki, signal) {
     const ses = await this.sesAc(mesaj);
-    if (signal.aborted) return this.jukebox.oda(mesaj.sunucuId).sira.length ? undefined : this.ayril(mesaj.sunucuId, true);
-    try {
-      await this.akit(ses, sarki.link, signal);
-    } catch (e) {
-      // YouTube sesi vermezse aynı şarkıyı SoundCloud'da ara
-      if (signal.aborted || !/youtube\.com/.test(sarki.link) || !/^Ses alınamadı/.test(e.message)) throw e;
-      console.error(e.message);
-      const yedek = await soundcloudAra(sarki.ad);
-      if (!yedek || signal.aborted) throw e;
-      await this.yaz(mesaj.kanalId, `↪️ YouTube sesi vermedi, SoundCloud'dan çalıyorum: ${yedek.ad}`);
-      await this.akit(ses, yedek.link, signal);
-    }
-  }
-
-  async akit(ses, link, signal) {
+    if (signal.aborted) return;
     let kaynak;
-    for await (const parca of sesParcalari(link, signal)) {
+    for await (const parca of sesParcalari(sarki, signal)) {
       if (ses.kapali) return;
       kaynak = ses.kaynak;
       await kaynak.captureFrame(new AudioFrame(parca, 48000, 2, parca.length / 2));
@@ -276,6 +274,11 @@ class Tebhos {
   }
 
   ayril(id, hemen) {
+    if (this.acilan.has(id)) {
+      // Odaya giriş sürüyor: bitince, bu arada yeni şarkı açılmadıysa çık
+      this.acilan.get(id).then(() => { if (!this.jukebox.oda(id).calan) this.ayril(id, hemen); }, () => {});
+      return;
+    }
     const ses = this.sesler.get(id);
     if (!ses) return;
     clearTimeout(ses.bos);

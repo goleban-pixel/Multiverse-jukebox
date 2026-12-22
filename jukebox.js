@@ -6,8 +6,8 @@ const ZAMAN_ASIMI = 10000;
 
 const YARDIM = [
   "🎵 **Multiverse Jukebox**",
-  "!çal <şarkı adı> → YouTube'da arar, ilk sonucu açar",
-  "!çal <YouTube veya Spotify linki> → o şarkıyı açar",
+  "!çal <şarkı adı> → şarkıyı bulup çalar",
+  "!çal <YouTube, Spotify veya SoundCloud linki> → o şarkıyı açar",
   "!geç → sıradaki şarkıya geçer",
   "!dur → müziği kapatır, sırayı siler",
   "!sıra → bekleyen şarkılar",
@@ -52,7 +52,7 @@ async function indir(url) {
   return r;
 }
 
-// Spotify linki -> "Sanatçı Şarkı". Ses Spotify'dan alınmaz, aynı şarkı YouTube'da aranır.
+// Spotify linki -> "Sanatçı Şarkı". Ses Spotify'dan alınmaz, aynı şarkı SoundCloud'da aranır.
 async function spotifyAdi(u, al = indir) {
   if (u.hostname === "spotify.link") u = new URL((await al(u.href)).url);
   const m = u.pathname.match(/\/track\/([A-Za-z0-9]{22})/);
@@ -71,33 +71,34 @@ async function spotifyAdi(u, al = indir) {
   return o.title;
 }
 
-const youtube = {
-  async ara(metin) {
-    try {
-      const r = await require("yt-search")(metin);
-      return cevir(r.videos.find((v) => v.seconds > 0));
-    } catch (e) {
-      console.error("YouTube araması olmadı, SoundCloud deneniyor:", e.message);
-      return require("./ses").soundcloudAra(metin);
-    }
-  },
-  async bul(id) { return cevir(await require("yt-search")({ videoId: id })); },
-};
-const cevir = (v) => v && { ad: v.title, saniye: v.seconds || 0, link: `https://www.youtube.com/watch?v=${v.videoId}` };
+// YouTube linki -> şarkının adı. YouTube'dan ses alınmaz, aynı şarkı SoundCloud'da aranır.
+async function youtubeAdi(id, al = indir) {
+  const o = await (await al(`https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v=${id}`)).json();
+  // "(Official Video)", "[Lyrics]" gibi ekler aramayı bozar
+  const ad = o.title.replace(/[([][^)\]]*(official|video|audio|lyric|klip|clip|hd|4k|söz)[^)\]]*[)\]]/gi, " ").replace(/\s+/g, " ").trim() || o.title;
+  const kanal = (o.author_name || "").replace(/ - Topic$/i, "");
+  return / [-–|] /.test(ad) ? ad : `${kanal} ${ad}`.trim();
+}
 
-async function sarkiBul(metin, kaynak = youtube, al = indir) {
+async function sarkiBul(metin, kaynak = require("./ses"), al = indir) {
   const u = linkMi(metin);
   if (!u) return kaynak.ara(metin);
+  if (/(^|\.)soundcloud\.com$/.test(u.hostname)) {
+    const sarki = await kaynak.linktenBul(u.href);
+    if (!sarki) throw new Hata("❌ Bu SoundCloud linkinde çalınabilir tek bir şarkı bulamadım.");
+    return sarki;
+  }
   if (/(^|\.)spotify\.(com|link)$/.test(u.hostname)) return kaynak.ara(await spotifyAdi(u, al));
   const id = youtubeId(u);
-  if (!id) throw new Hata("❌ Bu linki açamıyorum. YouTube veya Spotify şarkı linki at ya da şarkının adını yaz.");
-  return kaynak.bul(id);
+  if (!id) throw new Hata("❌ Bu linki açamıyorum. YouTube, Spotify veya SoundCloud şarkı linki at ya da şarkının adını yaz.");
+  return kaynak.ara(await youtubeAdi(id, al));
 }
 
 /*
   platform.yaz(kanalId, metin)            -> ZORUNLU: kanala mesaj yazar
   platform.sesCal(mesaj, sarki, signal)   -> ZORUNLU: ses odasında çalar, şarkı bitince biter, signal iptal olunca susar
   platform.sesteMi(mesaj)                 -> isteyen kişi bir ses odasında mı?
+  platform.hazirlan(mesaj)                -> ses odasına önceden girmeye başlar
   platform.ayril(odaId, hemen)            -> ses odasından çıkar (hemen=false ise biraz bekler)
 */
 class Jukebox {
@@ -126,6 +127,7 @@ class Jukebox {
       if (this.p.sesteMi && !this.p.sesteMi(mesaj)) return yaz("🔊 Önce bir ses odasına gir, sonra tekrar yaz.");
       // Aramalar sırayla yapılır ki şarkılar istenme sırasıyla çalsın
       const nesil = oda.nesil;
+      this.p.hazirlan?.(mesaj); // şarkı aranırken bot odaya girmeye başlar
       const is = oda.kuyruk.then(() => this.ekle(oda, mesaj, arg, yaz, nesil));
       oda.kuyruk = is.catch(() => {});
       return is;
@@ -155,15 +157,18 @@ class Jukebox {
 
   async ekle(oda, mesaj, arg, yaz, nesil) {
     if (oda.sira.length >= EN_FAZLA_SIRA) return yaz(`Sıra dolu (${EN_FAZLA_SIRA} şarkı).`);
+    const vazgec = () => { if (!oda.calan) this.p.ayril?.(mesaj.sunucuId || mesaj.kanalId, false); };
     let sarki;
     try {
       sarki = await this.bul(arg);
     } catch (e) {
+      vazgec();
       if (e instanceof Hata) return yaz(e.message);
       console.error("Arama hatası:", e);
       return yaz("⚠️ Şarkıyı ararken sorun çıktı, birazdan tekrar dene.");
     }
-    if (nesil !== oda.nesil) return; // arama sürerken !dur yazıldı
+    if (nesil !== oda.nesil) return vazgec(); // arama sürerken !dur yazıldı
+    if (!sarki) vazgec();
     if (!sarki) return yaz("❌ Bu isimde bir şarkı bulamadım.");
     oda.sira.push({ sarki, mesaj });
     if (oda.calan) return yaz(`➕ Sıraya eklendi (${oda.sira.length}.): ${sarki.ad}`);
@@ -203,4 +208,4 @@ class Jukebox {
   }
 }
 
-module.exports = { Jukebox, Hata, sarkiBul, spotifyAdi, youtubeId, linkMi };
+module.exports = { Jukebox, Hata, sarkiBul, spotifyAdi, youtubeAdi, youtubeId, linkMi };

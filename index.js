@@ -17,7 +17,7 @@ process.on("unhandledRejection", (e) => console.error("Beklenmeyen hata:", e));
 if (process.env.PORT) http.createServer((_, res) => res.end("Multiverse Jukebox calisiyor")).listen(process.env.PORT);
 
 (async () => {
-  await hazirla();
+  hazirla().catch((e) => console.error("Yedek indirici kurulamadı:", e.message)); // botu bekletmez
   const tebhos = new Tebhos(token);
   tebhos.jukebox = new Jukebox(tebhos);
   await tebhos.baglan();
